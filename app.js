@@ -1,7 +1,62 @@
-const { useState, useEffect, useRef, useSyncExternalStore } = React;
+import React, { useState, useEffect, useRef, useSyncExternalStore, useCallback } from 'react';
+import ReactDOM from 'react-dom';
 
 // Initialize WebsimSocket
 const room = new WebsimSocket();
+
+// --- Define stable helper functions for useSyncExternalStore ---
+// These functions wrap the WebsimSocket calls with error handling and default values.
+
+const getGameStates = () => {
+    try {
+        // Use optional chaining and nullish coalescing for safety
+        return room?.collection('gameState_v1')?.getList() ?? [];
+    } catch (e) {
+        console.error("Error calling getList for gameState_v1:", e);
+        return []; // Return empty array on error
+    }
+};
+
+const subscribeGameStates = (callback) => {
+    try {
+        const collection = room?.collection('gameState_v1');
+        if (collection && typeof collection.subscribe === 'function') {
+            return collection.subscribe(callback);
+        } else {
+            console.warn("gameState_v1 collection not available for subscription yet.");
+            // Return a no-op unsubscribe function if collection or subscribe is not ready
+            return () => {};
+        }
+    } catch (e) {
+        console.error("Error calling subscribe for gameState_v1:", e);
+        // Return a no-op unsubscribe function on error
+        return () => {};
+    }
+};
+
+const getStrokes = () => {
+    try {
+        return room?.collection('stroke_v1')?.getList() ?? [];
+    } catch (e) {
+        console.error("Error calling getList for stroke_v1:", e);
+        return [];
+    }
+};
+
+const subscribeStrokes = (callback) => {
+    try {
+        const collection = room?.collection('stroke_v1');
+        if (collection && typeof collection.subscribe === 'function') {
+            return collection.subscribe(callback);
+        } else {
+            console.warn("stroke_v1 collection not available for subscription yet.");
+            return () => {};
+        }
+    } catch (e) {
+        console.error("Error calling subscribe for stroke_v1:", e);
+        return () => {};
+    }
+};
 
 const App = () => {
     const [gameState, setGameState] = useState(null); // { targetImageUrl, strokes: [], score, status: 'playing' | 'scoring' | 'finished' }
@@ -16,68 +71,62 @@ const App = () => {
     const [lastPos, setLastPos] = useState(null);
     const currentStrokePoints = useRef([]); // Store points for the current stroke
 
-    // --- Database synchronization ---
-    const gameStates = useSyncExternalStore(
-        room.collection('gameState_v1').subscribe,
-        room.collection('gameState_v1').getList
-    );
-    const strokes = useSyncExternalStore(
-        room.collection('stroke_v1').subscribe,
-        room.collection('stroke_v1').getList
-    );
+    // --- Database synchronization using the stable helper functions ---
+    const gameStates = useSyncExternalStore(subscribeGameStates, getGameStates);
+    const strokes = useSyncExternalStore(subscribeStrokes, getStrokes);
 
+    // --- Fetch user info ---
     useEffect(() => {
         websim.runtime.whoami().then(user => setMyUsername(user.username));
         websim.getCreatedBy().then(creator => setCreatorUsername(creator.username));
     }, []);
 
+    // --- Game State Management ---
     // Get the latest game state or create one if none exists and user is the creator
     useEffect(() => {
-        if (!myUsername || !creatorUsername) return; // Wait for usernames
+        // Wait until essential info is loaded
+        if (!myUsername || !creatorUsername || !gameStates) return;
 
         const latestGameState = gameStates.length > 0 ? gameStates[0] : null; // getList returns newest first
 
         if (latestGameState) {
-            // Ensure status is valid, handle potential migration or reset if needed
-            if (!['playing', 'scoring', 'finished'].includes(latestGameState.status)) {
-                console.warn("Invalid game status found:", latestGameState.status, "Resetting to finished.");
-                // Optionally update the invalid state in DB, or just handle locally
-                setGameState({...latestGameState, status: 'finished'});
-            } else {
-                setGameState(latestGameState);
-            }
-        } else if (myUsername === creatorUsername) {
-            // Only the creator can start a new game
-            console.log("Creating new game state...");
-            generateNewTargetImageAndStartGame();
-        } else {
-            console.log("Waiting for creator to start the game...");
-            // Non-creators wait
-        }
-    }, [gameStates, myUsername, creatorUsername]);
-
-    // Update local 'hasDrawn' state based on strokes and current game
-    useEffect(() => {
-        if (!gameState || !myUsername) return;
-        // Ensure strokes are properly filtered for the *current* game ID
-        const userStrokesInCurrentGame = strokes.filter(s => s.gameId === gameState.id && s.username === myUsername);
-        setHasDrawn(userStrokesInCurrentGame.length > 0);
-    }, [strokes, gameState, myUsername]);
-
-    // Draw strokes from database onto canvas
-    useEffect(() => {
-        // Ensure canvas exists and game state exists before drawing
-        if (!drawingCanvasRef.current || !gameState) {
-            // If game state is null but canvas exists, clear it
-            if (drawingCanvasRef.current) {
-                const canvas = drawingCanvasRef.current;
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+            // Check if the local state needs updating (prevents infinite loops)
+            if (JSON.stringify(gameState) !== JSON.stringify(latestGameState)) {
+                // Ensure status is valid, handle potential migration or reset if needed
+                if (!['playing', 'scoring', 'finished', 'loading'].includes(latestGameState.status)) {
+                    console.warn("Invalid game status found:", latestGameState.status, "Resetting to finished.");
+                    // Optionally update the invalid state in DB, or just handle locally
+                    setGameState({ ...latestGameState, status: 'finished' });
+                } else {
+                    setGameState(latestGameState);
                 }
             }
-            return;
-        };
+        } else if (myUsername === creatorUsername && !gameState) { // Only create if no local state exists
+            // Only the creator can start a new game if none exists
+            console.log("No existing game state found. Creator creating new game...");
+            generateNewTargetImageAndStartGame();
+        } else if (myUsername !== creatorUsername && !gameState) {
+            console.log("Waiting for creator to start the game...");
+            // Non-creators wait, display loading/waiting message (handled by render logic)
+        }
+    }, [gameStates, myUsername, creatorUsername, gameState]); // Add gameState to dependency array
+
+    // --- Update local 'hasDrawn' state based on strokes and current game ---
+    useEffect(() => {
+        if (!gameState || !myUsername || !strokes) return;
+        // Check if the user has a stroke matching the CURRENT game ID
+        const userStrokesInCurrentGame = strokes.filter(s => s.gameId === gameState.id && s.username === myUsername);
+        const userHasDrawnInCurrentGame = userStrokesInCurrentGame.length > 0;
+        // Update state only if it changed
+        if (hasDrawn !== userHasDrawnInCurrentGame) {
+            setHasDrawn(userHasDrawnInCurrentGame);
+        }
+    }, [strokes, gameState, myUsername, hasDrawn]); // Add hasDrawn to dependencies
+
+    // --- Draw strokes from database onto canvas ---
+    useEffect(() => {
+        // Ensure canvas exists and game state exists before drawing
+        if (!drawingCanvasRef.current) return;
 
         const canvas = drawingCanvasRef.current;
         const ctx = canvas.getContext('2d');
@@ -86,207 +135,159 @@ const App = () => {
             return;
         }
 
-        ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear canvas
+        // Always clear canvas before redraw
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        // Filter strokes for the current game ID
-        const gameStrokes = strokes.filter(s => s.gameId === gameState.id);
+        // Only draw if there's an active game state
+        if (gameState && strokes) {
+            // Filter strokes for the current game ID
+            const gameStrokes = strokes.filter(s => s.gameId === gameState.id);
 
-        gameStrokes.forEach(stroke => {
-            // Add defensive checks for stroke data
-            if (stroke && stroke.points && stroke.color && stroke.size) {
-                drawStrokeOnCanvas(ctx, stroke.points, stroke.color, stroke.size);
-            } else {
-                console.warn("Skipping malformed stroke:", stroke);
-            }
-        });
+            gameStrokes.forEach(stroke => {
+                // Add defensive checks for stroke data
+                if (stroke && Array.isArray(stroke.points) && stroke.color && typeof stroke.size === 'number') {
+                    drawStrokeOnCanvas(ctx, stroke.points, stroke.color, stroke.size);
+                } else {
+                    console.warn("Skipping malformed stroke:", stroke);
+                }
+            });
+        }
 
     }, [strokes, gameState]); // Redraw when strokes or game state changes
 
-    // Draw reference image
+    // --- Draw reference image ---
     useEffect(() => {
-        // Guard clause: Ensure canvas ref, gameState, and targetImageUrl exist
-        if (!referenceCanvasRef.current || !gameState || !gameState.targetImageUrl) {
-            // If canvas exists but no image URL, clear the canvas
-            if (referenceCanvasRef.current) {
-                const canvas = referenceCanvasRef.current;
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                }
-            }
-            return;
-        }
+        if (!referenceCanvasRef.current) return;
 
         const canvas = referenceCanvasRef.current;
         const ctx = canvas.getContext('2d');
-
-        // Guard clause: Ensure context was successfully created
         if (!ctx) {
             console.error("Failed to get 2D context for reference canvas.");
             return;
         }
 
-        const img = new Image();
-        img.crossOrigin = "anonymous"; // Allow loading cross-origin images if needed
+        // Clear canvas if no game state or image URL
+        if (!gameState || !gameState.targetImageUrl) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            return;
+        }
 
-        // Store the URL that this effect instance is trying to load
+        const img = new Image();
+        img.crossOrigin = "anonymous";
         const imageUrlToLoad = gameState.targetImageUrl;
 
         img.onload = () => {
-            // --- Robustness checks inside the async callback ---
-            // 1. Check if the canvas ref is still valid (component might have unmounted)
-            if (!referenceCanvasRef.current) {
-                console.warn("Reference canvas ref missing when image onload fired.");
+            // Re-check conditions inside async callback
+            if (!referenceCanvasRef.current || !gameState || gameState.targetImageUrl !== imageUrlToLoad) {
+                console.warn("Conditions changed while reference image was loading. Aborting draw.");
                 return;
             }
-            const currentCanvas = referenceCanvasRef.current;
-
-            // 2. Check if the game state still exists and if the URL hasn't changed
-            //    (The effect should re-run if URL changes, but this adds safety)
-            if (!gameState || gameState.targetImageUrl !== imageUrlToLoad) {
-                console.warn("Game state or target URL changed while image was loading.");
-                return;
-            }
-
-            // 3. Get context again, in case it became invalid
-            const currentCtx = currentCanvas.getContext('2d');
+            const currentCtx = referenceCanvasRef.current.getContext('2d');
             if (!currentCtx) {
-                console.warn("Failed to get reference canvas context inside onload.");
+                console.warn("Reference canvas context lost before image draw.");
                 return;
             }
-
-            // If all checks pass, clear and draw the image
             try {
-                currentCtx.clearRect(0, 0, currentCanvas.width, currentCanvas.height);
-                currentCtx.drawImage(img, 0, 0, currentCanvas.width, currentCanvas.height);
+                currentCtx.clearRect(0, 0, canvas.width, canvas.height);
+                currentCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
             } catch (error) {
-                console.error("Error drawing reference image in onload:", error);
+                console.error("Error drawing reference image:", error);
             }
         };
 
         img.onerror = (error) => {
             console.error(`Error loading reference image: ${imageUrlToLoad}`, error);
-            // Optionally clear the canvas on error
             if (referenceCanvasRef.current) {
-                const errorCanvas = referenceCanvasRef.current;
-                const errorCtx = errorCanvas.getContext('2d');
-                if (errorCtx) {
-                    errorCtx.clearRect(0, 0, errorCanvas.width, errorCanvas.height);
-                    // Maybe draw an error message?
-                    // errorCtx.font = "16px sans-serif";
-                    // errorCtx.fillStyle = "red";
-                    // errorCtx.textAlign = "center";
-                    // errorCtx.fillText("Error loading image", errorCanvas.width / 2, errorCanvas.height / 2);
-                }
+                const errorCtx = referenceCanvasRef.current.getContext('2d');
+                if (errorCtx) errorCtx.clearRect(0, 0, canvas.width, canvas.height);
             }
         };
 
-        // Basic check if the URL looks like a URL before setting src
         if (typeof imageUrlToLoad === 'string' && (imageUrlToLoad.startsWith('http') || imageUrlToLoad.startsWith('data:'))) {
             img.src = imageUrlToLoad;
         } else {
             console.error("Invalid targetImageUrl:", imageUrlToLoad);
-            // Clear canvas if URL is invalid
             ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
 
-        // Cleanup function: Remove handlers and try to cancel image load on unmount/re-run
+        // Cleanup
         return () => {
-            // console.log("Cleaning up reference image effect for URL:", imageUrlToLoad);
             img.onload = null;
             img.onerror = null;
-            img.src = ''; // Setting src to empty string might help cancel loading
+            img.src = '';
         };
-    }, [gameState?.targetImageUrl]); // Re-run ONLY when the targetImageUrl changes
+    }, [gameState?.targetImageUrl]); // Dependency: only the URL
 
-    const generateNewTargetImageAndStartGame = async () => {
+    // --- Core Game Logic Functions ---
+
+    const generateNewTargetImageAndStartGame = useCallback(async () => {
         console.log("Generating new target image...");
-        setGameState(prev => prev ? { ...prev, status: 'loading' } : { status: 'loading' }); // Indicate loading state
+        // Use functional update to avoid stale state issues
+        setGameState(prev => ({ ...prev, status: 'loading', score: null, contributors: {} }));
 
         try {
-            // Define a list of diverse and simple prompts
             const prompts = [
-                "A red apple, cartoon style",
-                "A smiling yellow sun, simple drawing",
-                "A blue bird sitting on a branch, cartoon",
-                "A simple green tree, child's drawing style",
-                "A cute cat face, cartoon style",
-                "A basic house shape, cartoon",
-                "A happy cloud, simple lines",
-                "A single flower with stem and leaves, cartoon",
-                "A slice of pizza, cartoon style",
-                "A basic car shape, side view, cartoon"
+                "A red apple, cartoon style", "Smiling yellow sun, simple drawing", "Blue bird on branch, cartoon",
+                "Simple green tree, child's drawing", "Cute cat face, cartoon", "Basic house shape, cartoon",
+                "Happy cloud, simple lines", "Single flower, cartoon", "Pizza slice, cartoon", "Basic car, side view, cartoon"
             ];
-            // Select a random prompt
             const randomPrompt = prompts[Math.floor(Math.random() * prompts.length)];
             console.log("Using prompt:", randomPrompt);
 
-            const result = await websim.imageGen({
-                prompt: randomPrompt,
-                width: 512,
-                height: 512,
-            });
+            const result = await websim.imageGen({ prompt: randomPrompt, width: 512, height: 512 });
             const newImageUrl = result.url;
             console.log("New target image URL:", newImageUrl);
 
-            // Delete old strokes (fire and forget, best effort by creator)
+            // --- Cleanup previous game data (Best effort by creator) ---
+            const previousGameId = gameState?.id; // Capture ID *before* creating new game
             if (myUsername === creatorUsername) {
-                console.log("Attempting to delete old strokes...");
-                // Fetch only the IDs of old strokes for efficiency if possible,
-                // but getList gets full objects. Filter locally.
-                const allStrokes = room.collection('stroke_v1').getList();
-                const oldGameId = gameState?.id; // Get ID of the game *before* creating the new one
+                // Delete old strokes associated with the previous game
+                const allStrokes = getStrokes(); // Use the safe getter
                 let deleteCount = 0;
                 for (const stroke of allStrokes) {
-                    // Delete strokes not associated with the *new* game we are about to create
-                    // Or, more simply, if an old game existed, delete its strokes.
-                    if (oldGameId && stroke.gameId === oldGameId) {
-                        room.collection('stroke_v1').delete(stroke.id).catch(e => console.warn("Could not delete old stroke:", stroke.id, e));
+                    if (previousGameId && stroke.gameId === previousGameId) {
+                        // Fire and forget deletion
+                        room.collection('stroke_v1').delete(stroke.id).catch(e => console.warn("Failed to delete old stroke:", stroke.id, e));
                         deleteCount++;
-                    } else if (!oldGameId) {
-                        // If no previous game state, maybe delete orphaned strokes? Risky.
-                        // Safest is to only delete strokes from the known previous game ID.
                     }
                 }
-                console.log(`Attempted deletion of ${deleteCount} strokes from game ${oldGameId}`);
-            }
+                console.log(`Attempted deletion of ${deleteCount} strokes from previous game: ${previousGameId || 'N/A'}`);
 
-            const newGameState = {
-                targetImageUrl: newImageUrl,
-                strokeCount: 0,
-                status: 'playing', // playing, scoring, finished
-                score: null, // Will be set after scoring
-                contributors: {} // { username: true }
-            };
-
-            // Delete previous game state if it exists (only creator should do this ideally)
-            if (gameState && myUsername === creatorUsername) {
-                try {
-                    await room.collection('gameState_v1').delete(gameState.id);
-                    console.log("Deleted previous game state:", gameState.id);
-                } catch(e) {
-                    console.warn("Could not delete previous game state:", gameState.id, e);
+                // Delete the previous game state itself
+                if (previousGameId) {
+                    try {
+                        await room.collection('gameState_v1').delete(previousGameId);
+                        console.log("Deleted previous game state:", previousGameId);
+                    } catch (e) {
+                        console.warn("Could not delete previous game state:", previousGameId, e);
+                    }
                 }
             }
+            // --- End Cleanup ---
 
-            // Create the new game state
-            const createdGameState = await room.collection('gameState_v1').create(newGameState);
-            // No need to call setGameState here, the useSyncExternalStore hook will update it
-            // setGameState(createdGameState); // This would cause a race condition / redundant update
-            setHasDrawn(false); // Reset drawing status for the new game
+            const newGameStateData = {
+                targetImageUrl: newImageUrl,
+                // strokeCount: 0, // We derive count from strokes length
+                status: 'playing',
+                score: null,
+                contributors: {}
+            };
+
+            // Create the new game state - this will trigger update via useSyncExternalStore
+            const createdGameState = await room.collection('gameState_v1').create(newGameStateData);
             console.log("New game started with ID:", createdGameState.id);
+            setHasDrawn(false); // Reset drawing status for the new game
 
         } catch (error) {
             console.error("Error generating image or starting game:", error);
             // Revert loading state or set to finished on error
             setGameState(prev => prev ? { ...prev, status: 'finished' } : null);
-            // Handle error appropriately, maybe show a message to the user
         }
-    };
+        // Add dependencies for useCallback
+    }, [myUsername, creatorUsername, gameState?.id]); // Depend on IDs and usernames
 
     const drawStrokeOnCanvas = (ctx, points, color, size) => {
-        // Add checks for valid input
-        if (!ctx || !points || points.length < 1) return; // Allow single points for initial move
+        if (!ctx || !points || points.length < 1) return;
         ctx.beginPath();
         ctx.moveTo(points[0].x, points[0].y);
         ctx.strokeStyle = color;
@@ -294,37 +295,39 @@ const App = () => {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        // Only loop if there are more points to draw lines to
         if (points.length > 1) {
             for (let i = 1; i < points.length; i++) {
-                // Ensure point has x and y
                 if (points[i] && typeof points[i].x === 'number' && typeof points[i].y === 'number') {
                     ctx.lineTo(points[i].x, points[i].y);
                 } else {
                     console.warn("Skipping invalid point in stroke:", points[i]);
                 }
             }
-            ctx.stroke(); // Stroke the path after defining lines
+            ctx.stroke();
         } else {
-            // If only one point, draw a small circle/dot
-            // This handles the case where a user just clicks
+            // Draw a dot for single-point "strokes" (clicks)
             ctx.fillStyle = color;
             ctx.arc(points[0].x, points[0].y, size / 2, 0, Math.PI * 2);
             ctx.fill();
         }
     };
 
+    // --- Drawing Event Handlers ---
+    // Wrap handlers in useCallback to stabilize references if needed, though refs handle state access
+    // For simplicity, we'll keep them as is unless performance issues arise.
+
     const startDrawing = (e) => {
+        // Use gameState directly as it's updated by effects
         if (hasDrawn || gameState?.status !== 'playing' || !drawingCanvasRef.current) return;
-        e.preventDefault(); // Prevent default actions like text selection or scrolling
-        const pos = getMousePos(drawingCanvasRef.current, e.nativeEvent); // Use nativeEvent for position calculation
-        if (!pos) return; // Exit if position couldn't be determined
+        e.preventDefault();
+        const pos = getMousePos(drawingCanvasRef.current, e.nativeEvent);
+        if (!pos) return;
 
         setIsDrawing(true);
         setLastPos(pos);
-        currentStrokePoints.current = [pos]; // Start new stroke points array
+        currentStrokePoints.current = [pos];
 
-        // Draw the starting dot immediately
+        // Draw the starting dot immediately on the local canvas
         const canvas = drawingCanvasRef.current;
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -334,54 +337,55 @@ const App = () => {
 
     const draw = (e) => {
         if (!isDrawing || hasDrawn || gameState?.status !== 'playing' || !drawingCanvasRef.current) return;
-        e.preventDefault(); // Prevent default actions during move
+        e.preventDefault();
         const canvas = drawingCanvasRef.current;
         const ctx = canvas.getContext('2d');
-        const pos = getMousePos(canvas, e.nativeEvent); // Use nativeEvent
-        if (!pos || !lastPos) return; // Need current and last position
+        const pos = getMousePos(canvas, e.nativeEvent);
+        if (!pos || !lastPos) return;
 
-        // Check if position has actually changed to avoid redundant points
-        if (pos.x === lastPos.x && pos.y === lastPos.y) {
-            return;
-        }
+        // Avoid adding point if position hasn't changed
+        if (pos.x === lastPos.x && pos.y === lastPos.y) return;
 
-        // Draw locally immediately for responsiveness
+        // Draw the line segment locally for immediate feedback
         if (ctx) {
-            // Pass only the segment to draw for immediate feedback
             drawStrokeOnCanvas(ctx, [lastPos, pos], brushColor, brushSize);
         } else {
             console.warn("No context available during draw move");
-            return; // Don't proceed if context is lost
-        }
-
-        setLastPos(pos);
-        currentStrokePoints.current.push(pos); // Add point to current stroke
-    };
-
-    const stopDrawing = async () => {
-        // Ensure we were actually drawing and the game is in the right state
-        if (!isDrawing || !gameState || gameState.status !== 'playing') {
-            setIsDrawing(false); // Ensure isDrawing is reset even if we bail early
             return;
         }
 
-        // Reset drawing state immediately
+        setLastPos(pos);
+        currentStrokePoints.current.push(pos);
+    };
+
+    const stopDrawing = async () => {
+        if (!isDrawing || !gameState || gameState.status !== 'playing') {
+            setIsDrawing(false); // Ensure state is reset
+            return;
+        }
+
         setIsDrawing(false);
         setLastPos(null);
 
-        // Check if the stroke is valid (at least one point)
         if (currentStrokePoints.current.length < 1) {
             console.log("Stroke has no points, not saving.");
-            currentStrokePoints.current = []; // Reset points array
-            // No need to redraw canvas here, as nothing was permanently drawn yet
-            return; // Don't save if no points
+            currentStrokePoints.current = [];
+            // No DB save, no state change needed beyond resetting isDrawing
+            // Redraw canvas to remove the optimistically drawn start dot if it exists
+            if (drawingCanvasRef.current) {
+                const canvas = drawingCanvasRef.current;
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    const confirmedStrokes = getStrokes().filter(s => s.gameId === gameState.id); // Use safe getter
+                    confirmedStrokes.forEach(stroke => drawStrokeOnCanvas(ctx, stroke.points, stroke.color, stroke.size));
+                }
+            }
+            return;
         }
 
-        // Prevent further drawing *locally* for this round immediately.
-        // The `hasDrawn` state will be updated based on DB sync later,
-        // but this prevents double-clicks/fast interactions locally.
-        // Consider if this immediate local block is desired, or rely purely on DB sync.
-        // For now, let's set it optimistically.
+        // Optimistically set hasDrawn locally to prevent immediate redraw attempts
+        // The useEffect sync will confirm this later from DB state.
         setHasDrawn(true);
 
         const strokeData = {
@@ -389,11 +393,11 @@ const App = () => {
             points: currentStrokePoints.current,
             color: brushColor,
             size: brushSize,
+            // username is added automatically by WebsimSocket
         };
 
-        // Clear the local points array *after* capturing it for saving
-        const pointsToSave = [...currentStrokePoints.current]; // Make a copy
-        currentStrokePoints.current = []; // Reset for next potential draw (if allowed)
+        const pointsToSave = [...currentStrokePoints.current]; // Copy points before clearing
+        currentStrokePoints.current = []; // Reset local points buffer
 
         console.log("Saving stroke with points:", pointsToSave.length);
 
@@ -402,51 +406,49 @@ const App = () => {
             const savedStroke = await room.collection('stroke_v1').create(strokeData);
             console.log("Stroke saved with ID:", savedStroke.id);
 
-            // --- Game State Update Logic ---
-            // It's better to fetch the latest game state *before* updating
-            // to avoid race conditions if multiple users finish drawing simultaneously.
-            // However, useSyncExternalStore should provide the latest state already.
-            // Let's trust the current `gameState` object is reasonably up-to-date.
+            // --- Check game end condition ---
+            // Fetch the latest stroke count *after* create might return
+            // Need to be careful about race conditions here.
+            // It's safer to rely on the useSyncExternalStore `strokes` variable,
+            // but that might have a slight delay. Let's calculate optimistically.
+            const currentStrokeCount = getStrokes().filter(s => s.gameId === gameState.id).length; // Get current count from DB state
+            // This count INCLUDES the stroke we just potentially added (if DB sync is fast)
+            console.log(`Stroke count after save attempt: ${currentStrokeCount} / 10`);
 
-            const currentStrokeCount = strokes.filter(s => s.gameId === gameState.id).length;
-            const newStrokeCount = currentStrokeCount + 1; // Calculate based on potentially updated strokes list + 1 for the one just saved
+            // Update contributors on the existing game state
+            // Ensure myUsername is valid before adding
+            const updatedContributors = myUsername
+                ? { ...(gameState.contributors || {}), [myUsername]: true }
+                : (gameState.contributors || {});
 
-            console.log(`Stroke count: ${newStrokeCount} / 10 (calculated from current strokes + 1)`);
-
-            // Update contributors - ensure username is valid
-            const updatedContributors = myUsername ? { ...gameState.contributors, [myUsername]: true } : gameState.contributors;
-
-            if (newStrokeCount >= 10) { // Check if this stroke reaches the limit (e.g., 10)
+            if (currentStrokeCount >= 10) {
                 console.log("Stroke limit reached. Updating game state to scoring...");
+                // Update status and contributors
                 await room.collection('gameState_v1').update(gameState.id, {
-                    // strokeCount: newStrokeCount, // strokeCount might not be needed if we derive from strokes length
                     status: 'scoring',
                     contributors: updatedContributors
                 });
-                // Scoring will be triggered by the effect watching gameState status change to 'scoring'
-                // scoreDrawing(); // Don't call directly, let the effect handle it
+                // Scoring logic is triggered by the useEffect watching gameState.status
             } else {
-                console.log("Updating game state contributors (stroke count derived)");
+                console.log("Stroke limit not reached. Updating contributors.");
                 // Just update contributors, status remains 'playing'
                 await room.collection('gameState_v1').update(gameState.id, {
                     contributors: updatedContributors
-                    // strokeCount: newStrokeCount, // Optionally keep count in sync
                 });
             }
+
         } catch (error) {
             console.error("Error saving stroke or updating game state:", error);
-            // If saving failed, allow the user to draw again
+            // Revert optimistic UI changes if save failed
             setHasDrawn(false);
 
-            // --- Important: Revert the optimistically drawn stroke ---
-            // Redraw the canvas based *only* on strokes confirmed in the database
-            if (drawingCanvasRef.current) {
+            // Redraw the canvas based only on strokes confirmed in the database
+            if (drawingCanvasRef.current && gameState) {
                 const canvas = drawingCanvasRef.current;
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
                     ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    // Use the 'strokes' state variable which comes from the database
-                    const confirmedStrokes = strokes.filter(s => s.gameId === gameState.id);
+                    const confirmedStrokes = getStrokes().filter(s => s.gameId === gameState.id); // Use safe getter
                     confirmedStrokes.forEach(stroke => {
                         if (stroke && stroke.points && stroke.color && stroke.size) {
                             drawStrokeOnCanvas(ctx, stroke.points, stroke.color, stroke.size);
@@ -456,50 +458,46 @@ const App = () => {
                 }
             }
         }
-        // No finally block needed for currentStrokePoints reset, moved earlier
     };
 
+    // --- Scoring Logic ---
     // Effect to trigger scoring when game status changes to 'scoring'
     useEffect(() => {
-        // Only run scoreDrawing if the current user is the creator AND the status is 'scoring'
-        // This prevents multiple users potentially triggering the scoring LLM call.
-        // Alternatively, any user could trigger it, but ensure it only runs once.
-        // A simple way is to have the game state transition from 'scoring' to 'finished'
-        // only once the score is successfully recorded.
+        // Only the creator triggers the scoring process to avoid multiple calls
         if (gameState?.status === 'scoring' && myUsername === creatorUsername) {
-            console.log("Game status is 'scoring', creator is triggering score calculation.");
+            console.log("Game status is 'scoring', creator triggering score calculation.");
+            // Call the scoring function (defined below)
             scoreDrawing();
         } else if (gameState?.status === 'scoring') {
             console.log("Game status is 'scoring', waiting for creator to calculate score.");
+            // Non-creators just wait. Render logic shows "Scoring..." message.
         }
-    }, [gameState?.status, myUsername, creatorUsername]);
+    }, [gameState?.status, myUsername, creatorUsername]); // Add creatorUsername as dep
 
+    // Scoring function (now separate, called by effect)
     const scoreDrawing = async () => {
-        // Guard clauses: Ensure drawing canvas, game state, and correct status
+        // Add guards specific to this function's needs
         if (!drawingCanvasRef.current || !gameState || gameState.status !== 'scoring' || !gameState.targetImageUrl) {
-            console.warn("scoreDrawing called but conditions not met.", {
+            console.warn("scoreDrawing called but conditions not met (canvas, gameState, status='scoring', imageUrl).", {
                 hasCanvas: !!drawingCanvasRef.current,
-                hasGameState: !!gameState,
-                status: gameState?.status,
+                gameStateStatus: gameState?.status,
                 hasImageUrl: !!gameState?.targetImageUrl
             });
-            return;
+            return; // Abort scoring
         }
         console.log("Starting scoring process for game:", gameState.id);
 
         try {
             const drawingCanvas = drawingCanvasRef.current;
-            // Ensure canvas has content before getting data URL
             if (drawingCanvas.width === 0 || drawingCanvas.height === 0) {
                 throw new Error("Canvas has zero dimensions.");
             }
 
-            // It might be prudent to redraw the canvas from strokes JUST before scoring
-            // to ensure it reflects the final state accurately.
+            // Ensure canvas reflects the final state by redrawing from DB strokes
             const ctx = drawingCanvas.getContext('2d');
             if (!ctx) throw new Error("Could not get drawing context for scoring.");
             ctx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
-            const finalStrokes = strokes.filter(s => s.gameId === gameState.id);
+            const finalStrokes = getStrokes().filter(s => s.gameId === gameState.id); // Use safe getter
             finalStrokes.forEach(stroke => {
                 if (stroke && stroke.points && stroke.color && stroke.size) {
                     drawStrokeOnCanvas(ctx, stroke.points, stroke.color, stroke.size);
@@ -507,155 +505,127 @@ const App = () => {
             });
             console.log(`Redrew ${finalStrokes.length} strokes before scoring.`);
 
-            const drawingDataUrl = drawingCanvas.toDataURL('image/png'); // Specify format
+            const drawingDataUrl = drawingCanvas.toDataURL('image/png');
             if (!drawingDataUrl || drawingDataUrl === 'data:,') {
                 throw new Error("Failed to get valid data URL from drawing canvas.");
             }
 
             console.log("Sending images to LLM for comparison...");
-            // console.log("Target Image URL:", gameState.targetImageUrl);
-            // console.log("Drawing Data URL:", drawingDataUrl.substring(0, 100) + "..."); // Log snippet
 
-            // Use LLM to compare images
+            // LLM Call for comparison
             const completion = await websim.chat.completions.create({
                 messages: [
                     {
                         role: "system",
-                        content: `Compare the two images provided by the user. The first is the target image, the second is a collaborative drawing attempting to copy the first image using only 10 brush strokes. Evaluate the similarity based on shapes, colors, and overall composition. Provide a similarity score between 0 (no similarity) and 100 (identical). Respond ONLY with a JSON object containing the score, like this: {"score": number}`
+                        content: `Compare the target image (first) and the user drawing (second, 10 strokes). Evaluate similarity (shapes, colors, composition). Score 0-100. Respond ONLY with JSON: {"score": number}`
                     },
                     {
                         role: "user",
                         content: [
-                            { type: "text", text: "Target Image:" },
-                            { type: "image_url", image_url: { url: gameState.targetImageUrl } }, // Use the confirmed URL
-                            { type: "text", text: "User Drawing:" },
+                            { type: "text", text: "Target:" },
+                            { type: "image_url", image_url: { url: gameState.targetImageUrl } },
+                            { type: "text", text: "Drawing:" },
                             { type: "image_url", image_url: { url: drawingDataUrl } },
                         ],
                     },
                 ],
-                json: true, // Expect JSON output
+                json: true,
             });
 
             let score = 0; // Default score
             try {
                 const result = JSON.parse(completion.content);
-                // Validate the score format
                 if (typeof result.score === 'number' && result.score >= 0 && result.score <= 100) {
-                    score = Math.round(result.score); // Ensure integer score
+                    score = Math.round(result.score);
                     console.log("LLM Score received:", score);
                 } else {
                     console.warn("LLM returned invalid score format:", result);
-                    throw new Error("Invalid score format from LLM"); // Treat as error
+                    throw new Error("Invalid score format from LLM");
                 }
             } catch (parseError) {
                 console.error("Error parsing LLM response or invalid score:", parseError, completion.content);
-                // Decide how to handle - use default score 0, or re-throw/handle differently
-                // For now, we'll proceed to update status but maybe keep score null? Or set to 0? Let's set to 0.
-                score = 0; // Indicate failure with a score of 0
-                // Optionally re-throw if scoring MUST succeed: throw parseError;
+                score = 0; // Assign 0 on parse failure
             }
 
-            // Update game state with the score and set status to finished
+            // Update game state to 'finished' with the score
             await room.collection('gameState_v1').update(gameState.id, {
                 score: score,
                 status: 'finished'
             });
             console.log("Game state updated to 'finished' with score:", score);
 
-            // Award points (future enhancement):
-            // Could create 'scoreRecord' entries for each contributor.
-            // const contributors = Object.keys(gameState.contributors || {});
-            // for (const user of contributors) {
-            //    await room.collection('playerScore_v1').create({ userId: user, gameId: gameState.id, scoreAwarded: score });
-            // }
-
         } catch (error) {
             console.error("Error during scoring:", error);
-            // If scoring fails critically, revert status back to 'playing' or maybe a new 'error' state?
-            // Reverting to 'playing' might allow infinite retries if the error persists.
-            // Let's try reverting to 'playing' but log the error clearly.
+            // If scoring fails critically, consider how to recover.
+            // Maybe revert to 'playing' or set a specific 'error' state?
+            // Reverting might cause loops if the error is persistent.
+            // Let's try setting status to 'finished' but with score null to indicate failure.
             try {
-                // Check if gameState still exists before trying to update
-                const currentGameState = room.collection('gameState_v1').getList().find(g => g.id === gameState.id);
+                // Check if gameState still exists and is 'scoring' before updating
+                const currentGameState = getGameStates().find(g => g.id === gameState.id); // Use safe getter
                 if (currentGameState && currentGameState.status === 'scoring') {
-                    await room.collection('gameState_v1').update(gameState.id, { status: 'playing' }); // Revert status on error
-                    console.warn("Scoring failed, reverting game status to 'playing'. Please check logs.");
+                    await room.collection('gameState_v1').update(gameState.id, { status: 'finished', score: null }); // Mark as finished, score=null
+                    console.warn("Scoring failed, game set to 'finished' with null score.");
                 } else {
                     console.warn("Scoring failed, but game state was no longer 'scoring'. No status change made.");
                 }
             } catch (updateError) {
-                console.error("Failed to revert game status after scoring error:", updateError);
+                console.error("Failed to update game status after scoring error:", updateError);
             }
         }
-    };
+    }; // End scoreDrawing
 
+    // --- Helper Functions ---
     const getMousePos = (canvas, evt) => {
         if (!canvas) return null;
         const rect = canvas.getBoundingClientRect();
-        // Use changedTouches for touch events, fall back to clientX/Y for mouse
         const touch = evt.changedTouches ? evt.changedTouches[0] : null;
         const clientX = touch ? touch.clientX : evt.clientX;
         const clientY = touch ? touch.clientY : evt.clientY;
 
-        // Check if clientX/Y are valid numbers
         if (typeof clientX !== 'number' || typeof clientY !== 'number') {
             console.warn("Could not get valid client coordinates from event", evt);
             return null;
         }
-
+        // Scale position relative to canvas size if needed (currently assuming 1:1)
         return {
             x: clientX - rect.left,
             y: clientY - rect.top
         };
     };
 
-    // Event listeners setup using refs to handlers to avoid stale closures
-    const isDrawingRef = useRef(isDrawing);
-    useEffect(() => { isDrawingRef.current = isDrawing }, [isDrawing]);
-    const hasDrawnRef = useRef(hasDrawn);
-    useEffect(() => { hasDrawnRef.current = hasDrawn }, [hasDrawn]);
-    const gameStateRef = useRef(gameState);
-    useEffect(() => { gameStateRef.current = gameState }, [gameState]);
-    // Brush color/size don't strictly need refs if start/draw/stop read directly from state
-
+    // --- Setup Event Listeners for Drawing ---
+    // Using refs for state inside listeners is no longer necessary as handlers are defined
+    // within the component scope and will close over the latest state variables.
+    // However, using useCallback for handlers passed to listeners can prevent
+    // unnecessary listener re-attachment if dependencies are managed correctly.
+    // For now, keep it simple. Re-evaluate if performance issues arise.
     useEffect(() => {
         const canvas = drawingCanvasRef.current;
         if (!canvas) return;
 
-        const handleStart = (e) => {
-            // Read latest state from refs inside handler
-            if (!hasDrawnRef.current && gameStateRef.current?.status === 'playing') {
-                startDrawing(e);
-            }
-        };
-        const handleMove = (e) => {
-            // Read latest state from refs inside handler
-            if (isDrawingRef.current && !hasDrawnRef.current && gameStateRef.current?.status === 'playing') {
-                draw(e);
-            }
-        };
+        // Define handlers within the effect scope to close over relevant state/props
+        const handleStart = (e) => startDrawing(e);
+        const handleMove = (e) => draw(e);
         const handleEnd = (e) => {
-            // Read latest state from refs inside handler
-            if (isDrawingRef.current) { // Check if we were drawing before stopping
-                stopDrawing(e); // stopDrawing has its own internal state checks
+            if (isDrawing) { // Only call stopDrawing if we were actually drawing
+                stopDrawing(); // No event needed for stopDrawing logic
             }
         };
         const handleCancel = (e) => {
-            if (isDrawingRef.current) {
-                // Treat cancel like end, attempt to save stroke
+            if (isDrawing) {
                 console.log("Touch cancelled, stopping drawing.");
-                stopDrawing(e);
+                stopDrawing();
             }
         }
 
-        // Use passive: false to allow preventDefault()
-        const options = { passive: false };
+        const options = { passive: false }; // Need false to call preventDefault
 
         // Mouse events
         canvas.addEventListener('mousedown', handleStart, options);
         canvas.addEventListener('mousemove', handleMove, options);
-        window.addEventListener('mouseup', handleEnd); // Listen on window for mouseup outside canvas
-        // canvas.addEventListener('mouseleave', handleEnd); // Stop drawing if mouse leaves canvas - maybe unwanted? Let mouseup handle it.
+        // Listen for mouseup on window to catch drags ending outside canvas
+        window.addEventListener('mouseup', handleEnd);
 
         // Touch events
         canvas.addEventListener('touchstart', handleStart, options);
@@ -667,64 +637,70 @@ const App = () => {
             // Cleanup listeners
             canvas.removeEventListener('mousedown', handleStart, options);
             canvas.removeEventListener('mousemove', handleMove, options);
-            window.removeEventListener('mouseup', handleEnd);
-            // canvas.removeEventListener('mouseleave', handleEnd);
+            window.removeEventListener('mouseup', handleEnd); // Remove window listener
 
             canvas.removeEventListener('touchstart', handleStart, options);
             canvas.removeEventListener('touchmove', handleMove, options);
             canvas.removeEventListener('touchend', handleEnd, options);
             canvas.removeEventListener('touchcancel', handleCancel, options);
         };
-        // Dependencies: Re-attach listeners only if canvas ref changes.
-        // Handlers now use refs internally to access latest state.
-    }, [drawingCanvasRef]);
+        // Dependencies: Re-attach if canvas ref changes or if handlers need updated closures
+        // Due to direct state usage, depend on state variables read by handlers.
+    }, [drawingCanvasRef, startDrawing, draw, stopDrawing, isDrawing, hasDrawn, gameState?.status, brushColor, brushSize]); // Added dependencies
 
+    // --- New Game Button Handler ---
     const handleNewGameClick = () => {
-        // Only creator can start, and only if game is finished or non-existent
-        if (myUsername === creatorUsername && (!gameState || gameState?.status === 'finished' || gameState?.status === 'loading')) {
+        // Only creator can start, and only if game is finished/loading/null
+        if (myUsername === creatorUsername && (!gameState || ['finished', 'loading'].includes(gameState?.status))) {
             generateNewTargetImageAndStartGame();
         }
     }
 
-    // Derived state for rendering logic
-    const isLoading = !gameState && myUsername && myUsername !== creatorUsername && creatorUsername; // Non-creator waiting for host
-    const isGameLoading = gameState?.status === 'loading'; // Game assets being loaded
-    const canDraw = gameState?.status === 'playing' && !hasDrawn;
-    const isMyTurn = gameState?.status === 'playing' && !hasDrawn;
-    const hasAlreadyDrawn = gameState?.status === 'playing' && hasDrawn;
-    const isGameOver = gameState?.status === 'finished';
+    // --- Render Logic ---
+    // Derived state for easier conditional rendering
+    const isLoading = !gameState && myUsername && myUsername !== creatorUsername && creatorUsername;
+    const isGameLoading = gameState?.status === 'loading';
+    const isGamePlaying = gameState?.status === 'playing';
     const isScoring = gameState?.status === 'scoring';
-    const canStartNewGame = myUsername === creatorUsername && (!gameState || isGameOver);
+    const isGameOver = gameState?.status === 'finished';
+    const canDraw = isGamePlaying && !hasDrawn; // Can the current user draw?
+    const hasAlreadyDrawn = isGamePlaying && hasDrawn; // Has current user already drawn this round?
+    const canStartNewGame = myUsername === creatorUsername && (!gameState || isGameOver); // Can the current user start a new game?
 
     // Calculate stroke count based on synced strokes for the current game
-    const currentStrokeCount = gameState ? strokes.filter(s => s.gameId === gameState.id).length : 0;
+    const currentStrokeCount = gameState ? getStrokes().filter(s => s.gameId === gameState.id).length : 0; // Use safe getter
 
     return (
         <div className="flex flex-col items-center p-4 max-w-3xl mx-auto">
             <h1 className="text-3xl font-bold mb-4 text-gray-800">Collaborative Image Copy</h1>
             <p className="text-sm text-gray-600 mb-4">Each user gets one stroke to help copy the target image. Game ends after 10 strokes.</p>
 
-            {isLoading && (
-                <p className="text-xl text-gray-600 my-10">Waiting for the host ({creatorUsername || '...'}) to start the game...</p>
-            )}
-            {isGameLoading && (
-                <p className="text-xl text-blue-600 my-10 animate-pulse">Starting new game, generating image...</p>
-            )}
+            {/* Loading/Waiting States */}
+            {isLoading && <p className="text-xl text-gray-600 my-10">Waiting for {creatorUsername || 'host'} to start...</p>}
+            {isGameLoading && <p className="text-xl text-blue-600 my-10 animate-pulse">Starting new game, generating image...</p>}
 
+            {/* Main Game Area (only if gameState exists and not actively loading) */}
             {gameState && !isGameLoading && (
                 <>
-                    <p className="text-lg mb-2 font-medium text-gray-700">Strokes: {currentStrokeCount} / 10</p>
+                    {/* Stroke Count */}
+                    <p className="text-lg mb-2 font-medium text-gray-700">Strokes: {Math.min(currentStrokeCount, 10)} / 10</p>
+
+                    {/* Scoring Indicator */}
                     {isScoring && <p className="text-xl font-semibold text-blue-600 animate-pulse my-4">Comparing images, calculating score...</p>}
+
+                    {/* Game Over / Score Display */}
                     {isGameOver && (
                         <div className="text-center mb-4 p-6 bg-green-50 border border-green-300 rounded-lg shadow-md w-full max-w-md">
                             <p className="text-2xl font-bold text-green-700">Round Over!</p>
-                            <p className="text-3xl font-semibold my-2">Score: {gameState.score !== null ? gameState.score : 'N/A'}</p>
+                            <p className="text-3xl font-semibold my-2">
+                                Score: {gameState.score !== null ? gameState.score : <span className="text-red-500">Calculation Error</span>}
+                            </p>
                             <p className="mt-3 text-md text-gray-600">Contributors:</p>
                             <div className="flex flex-wrap justify-center gap-2 mt-1">
                                 {Object.keys(gameState.contributors || {}).length > 0 ? (
                                     Object.keys(gameState.contributors).map(username => (
                                         <span key={username} className="inline-flex items-center bg-gray-200 rounded-full px-3 py-1 text-sm font-medium text-gray-700">
-                                            <img src={`https://images.websim.ai/avatar/${username}`} alt={username} className="w-4 h-4 rounded-full mr-1.5" />
+                                            <img src={`https://images.websim.ai/avatar/${username}`} alt={username} className="w-4 h-4 rounded-full mr-1.5" loading="lazy" />
                                             {username}
                                         </span>
                                     ))
@@ -733,6 +709,7 @@ const App = () => {
                                 )}
                             </div>
 
+                            {/* New Game Button for Creator */}
                             {canStartNewGame && (
                                 <button
                                     onClick={handleNewGameClick}
@@ -741,75 +718,70 @@ const App = () => {
                                     Start New Round
                                 </button>
                             )}
+                            {/* Waiting message for non-creators */}
                             {!canStartNewGame && myUsername !== creatorUsername && (
-                                <p className="mt-6 text-gray-500">Waiting for the host ({creatorUsername || '...'}) to start a new round.</p>
+                                <p className="mt-6 text-gray-500">Waiting for {creatorUsername || 'host'} to start a new round.</p>
                             )}
                         </div>
                     )}
 
+                    {/* Canvas Container */}
                     <div className={`canvas-container bg-white shadow-lg rounded-md overflow-hidden ${isGameOver ? 'border-4 border-green-500' : 'border border-gray-300'}`}>
-                        {/* Reference Image Canvas (conditionally visible) */}
+                        {/* Reference Image Canvas */}
                         <canvas
                             ref={referenceCanvasRef}
-                            width="512"
-                            height="512"
-                            // Show reference faintly during play, clearly after game over
+                            width="512" height="512"
                             style={{
-                                opacity: isGameOver ? 1 : 0.15,
-                                zIndex: 1,
-                                pointerEvents: 'none' // Ensure it doesn't interfere with drawing
+                                opacity: isGameOver ? 1 : 0.15, // Clearly visible on game over
+                                zIndex: 1, pointerEvents: 'none', position: 'absolute', top: 0, left: 0, width: '100%', height: '100%'
                             }}
                         ></canvas>
                         {/* Drawing Canvas */}
                         <canvas
                             ref={drawingCanvasRef}
-                            width="512"
-                            height="512"
+                            width="512" height="512"
                             className={`${canDraw ? 'cursor-crosshair' : 'cursor-not-allowed'}`}
                             style={{
-                                zIndex: 2,
-                                touchAction: 'none', // Crucial for preventing scrolling on touch devices
-                                backgroundColor: 'transparent' // Ensure drawing canvas is transparent over reference
+                                zIndex: 2, touchAction: 'none', // Prevent scrolling on touch
+                                backgroundColor: 'transparent', // See reference through it
+                                position: 'absolute', top: 0, left: 0, width: '100%', height: '100%'
                             }}
                         ></canvas>
                     </div>
 
-                    {/* Controls only shown during playing state */}
-                    {gameState.status === 'playing' && (
+                    {/* Controls (only shown during playing state) */}
+                    {isGamePlaying && (
                         <div className="controls mt-4 p-4 bg-gray-100 rounded-lg shadow flex items-center justify-center space-x-4 md:space-x-6 w-full max-w-md">
                             <div className="flex items-center space-x-2">
                                 <label htmlFor="brushColor" className="text-sm font-medium text-gray-700">Color:</label>
                                 <input
-                                    type="color"
-                                    id="brushColor"
-                                    value={brushColor}
-                                    onChange={(e) => setBrushColor(e.target.value)}
+                                    type="color" id="brushColor"
+                                    value={brushColor} onChange={(e) => setBrushColor(e.target.value)}
                                     disabled={!canDraw}
                                     className="w-8 h-8 p-0 border rounded-md cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                                    title={canDraw ? "Select brush color" : "Cannot change color now"}
                                 />
                             </div>
-                            <div className="flex items-center space-x-2">
+                            <div className="flex items-center space-x-2 flex-grow max-w-xs">
                                 <label htmlFor="brushSize" className="text-sm font-medium text-gray-700">Size:</label>
                                 <input
-                                    type="range"
-                                    id="brushSize"
-                                    min="1"
-                                    max="30" // Increased max size
-                                    step="1"
-                                    value={brushSize}
-                                    onChange={(e) => setBrushSize(parseInt(e.target.value, 10))}
+                                    type="range" id="brushSize"
+                                    min="1" max="30" step="1"
+                                    value={brushSize} onChange={(e) => setBrushSize(parseInt(e.target.value, 10))}
                                     disabled={!canDraw}
-                                    className="w-24 h-5 bg-gray-200 rounded-lg appearance-none cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 accent-blue-500"
+                                    className="w-full h-5 bg-gray-200 rounded-lg appearance-none cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 accent-blue-500"
+                                    title={canDraw ? "Select brush size" : "Cannot change size now"}
                                 />
                                 <span className="text-sm font-medium text-gray-700 w-8 text-right">{brushSize}px</span>
                             </div>
                         </div>
                     )}
 
-                    {/* Turn indicators */}
-                    {isMyTurn && <p className="text-green-600 font-semibold mt-3 text-lg animate-pulse">Your turn to draw!</p>}
+                    {/* Turn/Status Indicators */}
+                    {canDraw && <p className="text-green-600 font-semibold mt-3 text-lg animate-pulse">Your turn to draw!</p>}
                     {hasAlreadyDrawn && <p className="text-blue-600 mt-3 text-lg">You've added your stroke! Waiting for others...</p>}
-                    {gameState.status === 'playing' && !isMyTurn && !hasAlreadyDrawn && <p className="text-gray-500 mt-3 text-lg">Waiting for your turn or other players...</p>}
+                    {isGamePlaying && !canDraw && !hasAlreadyDrawn && currentStrokeCount < 10 && <p className="text-gray-500 mt-3 text-lg">Waiting for other players...</p>}
+                    {isGamePlaying && !canDraw && !hasAlreadyDrawn && currentStrokeCount >= 10 && <p className="text-gray-500 mt-3 text-lg">Stroke limit reached. Waiting for score...</p>}
 
                 </>
             )}
@@ -817,5 +789,6 @@ const App = () => {
     );
 };
 
+// --- Render the App ---
 const root = ReactDOM.createRoot(document.getElementById('root'));
 root.render(<App />);
