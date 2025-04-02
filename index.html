@@ -1,27 +1,74 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Collaborative Image Guesser</title>
+    <title>Collaborative Image Copy</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.development.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.development.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@babel/standalone/babel.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/websim@1.1.0/dist/websim.umd.js"></script>
     <style>
-        body { background-color: #f0f0f0; font-family: sans-serif; }
-        .canvas-container { position: relative; width: 512px; height: 512px; border: 1px solid #ccc; margin: 20px auto; }
-        #drawingCanvas, #referenceCanvas { position: absolute; top: 0; left: 0; }
-        #referenceCanvas { z-index: 1; opacity: 0.5; }
-        #drawingCanvas { z-index: 2; cursor: crosshair; }
-        .controls { text-align: center; margin-top: 10px; }
-        .score-board { margin-top: 20px; padding: 10px; background-color: #fff; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        body { background-color: #f7fafc; font-family: sans-serif; }
+        .canvas-container {
+            position: relative;
+            width: 90vw; 
+            max-width: 512px; 
+            height: 90vw; 
+            max-height: 512px; 
+            margin: 20px auto;
+        }
+        .canvas-container canvas {
+             position: absolute;
+             top: 0;
+             left: 0;
+             width: 100%;
+             height: 100%;
+        }
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none; 
+            appearance: none;
+            width: 20px; 
+            height: 20px; 
+            background: #3b82f6; 
+            border-radius: 50%; 
+            cursor: pointer;
+        }
+        input[type="range"]::-moz-range-thumb {
+             width: 20px;
+             height: 20px;
+             background: #3b82f6;
+             border-radius: 50%;
+             cursor: pointer;
+             border: none; 
+        }
+        input[type="color"] {
+             -webkit-appearance: none;
+             -moz-appearance: none;
+             appearance: none;
+             background-color: transparent; 
+             border: none; 
+             cursor: pointer;
+        }
+        input[type="color"]::-webkit-color-swatch-wrapper {
+             padding: 0; 
+        }
+        input[type="color"]::-webkit-color-swatch {
+             border: 1px solid #ccc; 
+             border-radius: 4px; 
+        }
+         input[type="color"]::-moz-color-swatch {
+             border: 1px solid #ccc;
+             border-radius: 4px;
+         }
     </style>
 </head>
-<body>
-    <div id="root" class="container mx-auto p-4"></div>
+<body class="bg-gray-50">
+    <div id="root" class="container mx-auto p-4">
+        <div class="text-center text-gray-500 mt-10">Loading App...</div>
+    </div>
 
-    <script type="text/babel" src="app.js"></script>
+    <script type="text/babel" data-presets="react" src="app.js"></script>
 <script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
 </body>
 </html>
-
