@@ -3,9 +3,12 @@
 <head>
     <title>Collaborative Image Copy</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Tailwind CSS -->
     <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+    <!-- React -->
     <script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.development.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Import Map -->
     <script type="importmap">
       {
         "imports": {
@@ -15,15 +18,15 @@
         }
       }
     </script>
+    <!-- Websim Client Library -->
     <script src="https://cdn.jsdelivr.net/npm/websim@1.1.0/dist/websim.umd.js"></script>
     <style>
         body { background-color: #f7fafc; font-family: sans-serif; }
         .canvas-container {
             position: relative;
-            width: 90vw; 
+            width: 90vw;
             max-width: 512px; 
-            height: 90vw; 
-            max-height: 512px; 
+            aspect-ratio: 1 / 1;
             margin: 20px auto;
         }
         .canvas-container canvas {
@@ -57,6 +60,9 @@
              background-color: transparent; 
              border: none; 
              cursor: pointer;
+             width: 32px; 
+             height: 32px; 
+             padding: 0; 
         }
         input[type="color"]::-webkit-color-swatch-wrapper {
              padding: 0; 
@@ -64,10 +70,14 @@
         input[type="color"]::-webkit-color-swatch {
              border: 1px solid #ccc; 
              border-radius: 4px; 
+             width: 100%; 
+             height: 100%; 
         }
          input[type="color"]::-moz-color-swatch {
              border: 1px solid #ccc;
              border-radius: 4px;
+             width: 100%; 
+             height: 100%; 
          }
     </style>
 </head>
@@ -76,6 +86,7 @@
         <div class="text-center text-gray-500 mt-10">Loading App...</div>
     </div>
 
+    <!-- Load app.js as a module -->
     <script type="module" src="app.js"></script>
 <script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
 </body>
